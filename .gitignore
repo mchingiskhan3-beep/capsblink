@@ -1,0 +1,9 @@
+# build output and runtime state, never commit
+capsled
+*.app
+sessions/
+*.log
+daemon.pid
+.daemon.lock
+*.bak
+.DS_Store

@@ -1,0 +1,34 @@
+# capsblink settings: edit and the next session picks them up.
+
+# How the "working" state looks. pulse = Claude Code's PulsingDot curve;
+# blink = hard on/off, using CAPSBLINK_ON / CAPSBLINK_OFF below.
+#
+# States are fixed by rule: working -> this animation, question asked -> steady
+# on, not working -> dark. Only the working animation is configurable.
+CAPSBLINK_STYLE=pulse
+
+# Seconds per cycle. 1.5 matches `animation: 1.5s ease-in-out infinite pulse-dot`
+# in the app bundle; the easing (cubic-bezier .42,0,.58,1) is baked into capsled.
+CAPSBLINK_PERIOD=1.5
+
+# Brightness range of the fade, 0..1. Together these are the smoothness dial.
+#
+# The LED accepts ~260 writes/sec and nothing more, so brightness is synthesised
+# by a 1-bit delta-sigma stream. The average is exact at any level, but the
+# stream's own frequency collapses toward both rails: near black the lit slots
+# are far apart, near full the dark slots are, and either reads as flicker.
+# It peaks around 50%. Narrowing to 0.35-0.75 is the smoothest this hardware
+# can do (flicker stays above ~65 Hz all cycle) but the breath is shallow;
+# 0.2-0.9 is the chosen trade: clearly deeper fade, with a little shimmer at
+# the extremes of each breath. 0.0-1.0 is maximum contrast and visibly rough.
+CAPSBLINK_MIN=0.2
+CAPSBLINK_MAX=0.9
+
+# Perceptual correction: duty = eased^GAMMA, so apparent brightness tracks the
+# dot's eased ramp rather than the raw duty cycle.
+CAPSBLINK_GAMMA=2.2
+
+# blink style only: seconds lit / seconds dark
+CAPSBLINK_ON=0.15
+CAPSBLINK_OFF=0.85
+CAPSBLINK_ENABLED=1

@@ -1,0 +1,162 @@
+#!/bin/bash
+# capsblink: blink the Caps Lock LED while a Claude Code session is open.
+#
+#   capsblink start [STATE]  register this session in STATE and run the animator
+#   capsblink stop           unregister; the animator quits when the last one leaves
+#   capsblink status         what is registered right now
+#   capsblink demo           run the current style for 8 seconds
+#
+# STATE is idle (dark), work (breathing pulse) or ask (steady on); it defaults
+# to work. A session that has finished goes back to idle. With several sessions
+# open the animator shows the highest-priority one: ask beats work beats idle.
+#
+# start/stop read the hook payload on stdin to get .session_id.
+set -u
+
+DIR="$HOME/.claude/capsblink"
+BIN="$DIR/capsled"
+MARKERS="$DIR/sessions"
+PIDFILE="$DIR/daemon.pid"
+LOCK="$DIR/.daemon.lock"
+
+[ -x "$BIN" ] || exit 0
+# Auto-export everything the config sets: the animator is a separate process
+# and reads these from the environment. A hand-maintained export list silently
+# drops any setting added later: CAPSBLINK_MIN/MAX were already being lost.
+set -a
+[ -f "$DIR/config" ] && . "$DIR/config"
+set +a
+
+# Master switch. Off means the hooks become no-ops and any running animator is
+# told to quit, so disabling never leaves the LED stuck mid-breath.
+if [ "${CAPSBLINK_ENABLED:-1}" = "0" ] && [ "${1:-}" != "status" ]; then
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        kill "$(cat "$PIDFILE")" 2>/dev/null
+        rm -f "$PIDFILE"
+    fi
+    rm -f "$MARKERS"/* 2>/dev/null
+    exit 0
+fi
+
+# The claude process this hook belongs to. Markers are keyed to it so a session
+# that dies without firing SessionEnd gets cleaned up instead of blinking forever.
+# Match on the executable name, never on argv. Every shell in the hook's own
+# ancestry carries "claude" in its command line just from this script's path,
+# and the session process carries "capsblink" from its --add-dir, so any argv
+# pattern adopts the wrong process and the marker dies the instant the hook
+# returns. The per-session binary is named exactly `claude`; the desktop app
+# itself is `Claude`, kept only as a fallback so a missed match degrades to
+# app-lifetime rather than to a corpse.
+owner_pid() {
+    # One ps snapshot, one awk walk. These hooks fire on every tool call, so the
+    # old loop (two ps forks per ancestor) was the wrong shape entirely.
+    # Match the executable name, never argv: every shell in the hook's ancestry
+    # carries "claude" from this script's path, and the session process carries
+    # "capsblink" from its --add-dir, so argv matching adopts the wrong process
+    # and the marker dies the instant the hook returns. The per-session binary
+    # is exactly `claude`; the desktop app is `Claude`, kept as a fallback.
+    ps -Ao pid=,ppid=,comm= 2>/dev/null | awk -v start="$PPID" '
+        { pp[$1] = $2
+          c = $3; for (i = 4; i <= NF; i++) c = c " " $i   # paths contain spaces
+          n = split(c, seg, "/"); base[$1] = seg[n] }
+        END {
+          p = start; fb = ""
+          for (i = 0; i < 12 && p > 1; i++) {
+            if (base[p] == "claude") { print p; exit }
+            if (base[p] == "Claude" && fb == "") fb = p
+            if (!(p in pp)) break
+            p = pp[p]
+          }
+          print (fb != "" ? fb : start)
+        }'
+}
+
+# Which hook fired, when, and what it asked for. Without this a hook that never
+# fires is indistinguishable from one that fires and does nothing.
+trace() {
+    printf '%s %s %s\n' "$(date '+%H:%M:%S')" "${1:-?}" "${2:-}" >> "$DIR/hooks.log"
+    if [ "$(wc -l < "$DIR/hooks.log" 2>/dev/null || echo 0)" -gt 400 ]; then
+        tail -200 "$DIR/hooks.log" > "$DIR/hooks.log.tmp" && mv "$DIR/hooks.log.tmp" "$DIR/hooks.log"
+    fi
+}
+
+marker() {
+    local sid
+    sid=$(jq -r '.session_id // empty' 2>/dev/null)
+    [ -n "$sid" ] || sid="pid-$(owner_pid)"
+    printf '%s/%s' "$MARKERS" "$(printf '%s' "$sid" | tr -c 'A-Za-z0-9._-' '_')"
+}
+
+daemon_alive() {
+    local pid
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+case "${1:-}" in
+start)
+    mkdir -p "$MARKERS"
+    state="${2:-work}"
+    case "$state" in idle|work|ask) ;; *) state=work ;; esac
+    # The marker has to be one write: the daemon reads this file concurrently
+    # and must never catch it half-written with the pid but no state.
+    printf '%s %s\n' "$(owner_pid)" "$state" > "$(marker)"
+    trace start "$state"
+    if ! daemon_alive && mkdir "$LOCK" 2>/dev/null; then
+        nohup "$BIN" daemon "$MARKERS" >/dev/null 2>&1 &
+        echo $! > "$PIDFILE"
+        rmdir "$LOCK" 2>/dev/null
+    fi
+    ;;
+stop)
+    trace stop
+    rm -f "$(marker)"
+    if [ -z "$(ls -A "$MARKERS" 2>/dev/null)" ]; then
+        daemon_alive && kill "$(cat "$PIDFILE")" 2>/dev/null
+        rm -f "$PIDFILE"
+        rmdir "$LOCK" 2>/dev/null
+        "$BIN" restore   # hand the LED back to the real Caps Lock state
+    fi
+    ;;
+preview)
+    # The UI holds this while its panel is open: same machinery as a session,
+    # but owned by the app's pid so it vanishes if the app dies.
+    mkdir -p "$MARKERS"
+    if [ "${2:-off}" = "off" ]; then
+        rm -f "$MARKERS/ui-preview"
+        if [ -z "$(ls -A "$MARKERS" 2>/dev/null)" ]; then
+            daemon_alive && kill "$(cat "$PIDFILE")" 2>/dev/null
+            rm -f "$PIDFILE"
+            "$BIN" restore
+        fi
+    else
+        printf '%s %s\n' "${3:-$PPID}" "$2" > "$MARKERS/ui-preview"
+        if ! daemon_alive && mkdir "$LOCK" 2>/dev/null; then
+            nohup "$BIN" daemon "$MARKERS" >/dev/null 2>&1 &
+            echo $! > "$PIDFILE"
+            rmdir "$LOCK" 2>/dev/null
+        fi
+    fi
+    ;;
+status)
+    echo "style:  ${CAPSBLINK_STYLE:-pulse}"
+    echo "daemon: $(daemon_alive && echo "running (pid $(cat "$PIDFILE"))" || echo stopped)"
+    echo "sessions:"
+    found=0
+    for f in "$MARKERS"/*; do
+        [ -e "$f" ] || continue
+        found=1
+        read -r mpid mstate < "$f"
+        if kill -0 "$mpid" 2>/dev/null; then alive="owner $mpid"; else alive="owner $mpid DEAD"; fi
+        printf '  %-40s %-5s %s\n' "$(basename "$f")" "${mstate:-work}" "$alive"
+    done
+    [ "$found" = 1 ] || echo "  (none)"
+    ;;
+demo)
+    "$BIN" "${CAPSBLINK_STYLE:-pulse}" "${2:-8}"
+    ;;
+*)
+    echo "usage: capsblink start [idle|work|ask] | stop | preview STATE PID | preview off | status | demo" >&2
+    exit 2
+    ;;
+esac
